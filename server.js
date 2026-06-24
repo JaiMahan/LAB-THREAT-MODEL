@@ -9,6 +9,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const url = require("url");
+const crypto = require("crypto");
 
 const PUBLIC_DIR = path.join(__dirname, "public");
 
@@ -25,6 +26,21 @@ const REQUESTS = [
   { id: 2, owner: "bob", amount: 120.0, category: "Equipment", description: "USB-C dock", status: "Pending" },
   { id: 3, owner: "alice", amount: 18.0, category: "Meals", description: "Team lunch", status: "Approved" },
 ];
+
+// ---- Server-side session store (the trustworthy source of role truth) ----
+// Maps an opaque session id -> { username, role }. The client never sees or
+// sets the role used for authorization; it only holds an HttpOnly session id.
+const SESSIONS = {};
+
+function parseCookies(req) {
+  const header = req.headers.cookie || "";
+  const out = {};
+  header.split(";").forEach(part => {
+    const i = part.indexOf("=");
+    if (i > -1) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
 
 const MIME = { ".html": "text/html", ".js": "application/javascript", ".css": "text/css" };
 
@@ -80,7 +96,12 @@ const server = http.createServer((req, res) => {
       if (!user || user.password !== password) {
         return send(res, 401, { error: "Invalid credentials" });
       }
-      return send(res, 200, { username, role: user.role, name: user.name });
+      // Establish a server-side session. The role is recorded here, on the
+      // server, from the authoritative USERS record — never from the client.
+      const sid = crypto.randomBytes(16).toString("hex");
+      SESSIONS[sid] = { username, role: user.role };
+      const cookie = `sid=${sid}; HttpOnly; Path=/; SameSite=Strict`;
+      return send(res, 200, { username, role: user.role, name: user.name }, { "Set-Cookie": cookie });
     });
   }
 
@@ -112,9 +133,16 @@ const server = http.createServer((req, res) => {
   const decisionMatch = pathname.match(/^\/api\/requests\/(\d+)\/decision$/);
   if (req.method === "POST" && decisionMatch) {
     return readBody(req, body => {
-      const { decision, actingRole } = body;
+      const { decision } = body;
 
-      if (actingRole !== "manager") {
+      // Authorization is decided here, server-side, from the session record.
+      // The client-supplied `actingRole` is ignored entirely.
+      const sid = parseCookies(req).sid;
+      const session = SESSIONS[sid];
+      if (!session) {
+        return send(res, 401, { error: "Not authenticated" });
+      }
+      if (session.role !== "manager") {
         return send(res, 403, { error: "Only managers can approve or reject requests" });
       }
 
